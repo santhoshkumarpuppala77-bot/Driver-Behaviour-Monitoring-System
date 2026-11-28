@@ -33,8 +33,9 @@ st.set_page_config(
 APP_DIR = Path(__file__).resolve().parent
 FACE_MODEL_PATH = Path(os.getenv("FACE_MODEL_PATH", APP_DIR / "face_landmarker.task"))
 YOLO_MODEL_PATH = os.getenv("YOLO_MODEL_PATH", "yolo26n.pt")
-YOLO_INTERVAL_SECONDS = 1.25
+YOLO_INTERVAL_SECONDS = 2.0
 YOLO_IMAGE_SIZE = 320
+FACE_PROCESS_WIDTH = 320  # Run face landmarks on a smaller copy, display the original frame.
 EAR_DROWSY_SECONDS = 1.0
 MAR_DROWSY_SECONDS = 1.5
 
@@ -45,7 +46,7 @@ MAR_FRAMES = 30
 
 BLINK_MAX_DURATION = 0.50
 YAWN_MIN_DURATION = 1.00
-HEAD_AWAY_MIN_DURATION = 2.00
+HEAD_AWAY_MIN_DURATION = 4.00
 YAW_THRESHOLD = 18
 PITCH_THRESHOLD = 12
 CALIBRATION_FRAMES = 30
@@ -281,6 +282,8 @@ class DriverMonitoringProcessor(VideoProcessorBase):
         self.active_objects = {}
         self.last_object_check = 0.0
         self.last_yolo_objects = []
+        self.yolo_busy = False
+        self.yolo_state_lock = threading.Lock()
 
         self.finalized = False
 
@@ -304,6 +307,34 @@ class DriverMonitoringProcessor(VideoProcessorBase):
                 counter, activity, start_dt, now - start_time,
                 "Continuous object detection; this does not confirm driver use"
             )
+
+    def _run_yolo_in_background(self, frame_copy):
+        """Run object detection off the camera thread so YOLO cannot freeze video."""
+        try:
+            small = cv2.resize(
+                frame_copy,
+                (YOLO_IMAGE_SIZE, max(1, int(frame_copy.shape[0] * YOLO_IMAGE_SIZE / frame_copy.shape[1]))),
+                interpolation=cv2.INTER_AREA
+            )
+            predictions = self.yolo.predict(
+                source=small, imgsz=YOLO_IMAGE_SIZE, conf=0.40, verbose=False,
+                device="cpu"
+            )
+            detected = set()
+            if predictions and predictions[0].boxes is not None:
+                for box in predictions[0].boxes:
+                    class_id = int(box.cls[0])
+                    class_name = self.yolo.names[class_id]
+                    if class_name in TARGET_CLASSES:
+                        detected.add(class_name)
+            with self.yolo_state_lock:
+                self.last_yolo_objects = sorted(detected)
+        except Exception:
+            # Keep the stream alive if an occasional object-inference call fails.
+            pass
+        finally:
+            with self.yolo_state_lock:
+                self.yolo_busy = False
 
     def finalize(self):
         if self.finalized:
@@ -377,26 +408,19 @@ class DriverMonitoringProcessor(VideoProcessorBase):
         height, width = img.shape[:2]
         now = time.monotonic()
 
-        # YOLO object detection: run every few frames to reduce CPU load.
+        # Schedule YOLO in a background thread. The camera thread never waits for it.
         if now - self.last_object_check >= YOLO_INTERVAL_SECONDS:
-            try:
-                # Smaller image + less frequent inference reduce CPU load.
-                predictions = self.yolo.predict(
-                    source=img, imgsz=YOLO_IMAGE_SIZE, conf=0.40, verbose=False
-                )
-                detected = set()
-                if predictions and predictions[0].boxes is not None:
-                    for box in predictions[0].boxes:
-                        class_id = int(box.cls[0])
-                        class_name = self.yolo.names[class_id]
-                        if class_name in TARGET_CLASSES:
-                            detected.add(class_name)
-                self.last_yolo_objects = sorted(detected)
-            except Exception:
-                self.last_yolo_objects = []
-            self.last_object_check = now
-
-        detected_objects = self.last_yolo_objects
+            with self.yolo_state_lock:
+                if not self.yolo_busy:
+                    self.yolo_busy = True
+                    self.last_object_check = now
+                    threading.Thread(
+                        target=self._run_yolo_in_background,
+                        args=(img.copy(),),
+                        daemon=True
+                    ).start()
+        with self.yolo_state_lock:
+            detected_objects = list(self.last_yolo_objects)
 
         self._update_object(
             "phone", "cell phone" in detected_objects,
@@ -416,10 +440,15 @@ class DriverMonitoringProcessor(VideoProcessorBase):
                         (25, height - 25), cv2.FONT_HERSHEY_SIMPLEX,
                         0.55, (0, 255, 255), 2)
 
-        # Face Landmarker uses the original camera frame.
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        # Keep the camera display at its captured size, but run MediaPipe on a
+        # smaller copy to reduce CPU load. Face landmark coordinates are normalized.
+        process_height = max(1, int(height * FACE_PROCESS_WIDTH / width))
+        process_img = cv2.resize(
+            img, (FACE_PROCESS_WIDTH, process_height), interpolation=cv2.INTER_AREA
+        )
+        rgb = cv2.cvtColor(process_img, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        self.timestamp_ms += 33
+        self.timestamp_ms = max(self.timestamp_ms + 1, int(now * 1000))
         results = self.face_detector.detect_for_video(mp_image, self.timestamp_ms)
 
         direction = "Looking Forward"
@@ -507,7 +536,7 @@ class DriverMonitoringProcessor(VideoProcessorBase):
             self.drowsiness_active = drowsy
 
             # Head pose calibration and direction.
-            pose = estimate_head_pose(landmarks, width, height)
+            pose = estimate_head_pose(landmarks, FACE_PROCESS_WIDTH, process_height)
             if pose is not None:
                 pitch, yaw, roll = pose
                 if self.pose_baseline is None:
@@ -741,7 +770,7 @@ elif trip_running:
             mode=WebRtcMode.SENDRECV,
             video_processor_factory=lambda: DriverMonitoringProcessor(current_trip),
             media_stream_constraints={
-                "video": {"width": {"ideal": 480}, "height": {"ideal": 360}},
+                "video": {"width": {"ideal": 640}, "height": {"ideal": 480}, "frameRate": {"ideal": 20, "max": 24}},
                 "audio": False
             },
             async_processing=True
